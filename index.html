@@ -85,10 +85,11 @@ button, i {
 
 button:hover,
 i:hover {
-	background-color: #999;
+	/*background-color: #999;*/
 }
 i.sel {
 	background-color: #404040;
+	color: white;
 }
 
 input[type='text'],
@@ -118,10 +119,6 @@ input[type='password'] {
 #pageSwitcher button,
 #pageSwitcher i {
 	user-select: initial;
-	background-color: transparent;
-	color: #333;
-	border-radius: 20%;
-	overflow: hidden;
 	line-height: 3rem;
 	font-size: 1.3rem;
 	width: 3rem;
@@ -195,6 +192,13 @@ body.showScreen #tally_img {
 	display: none;
 }
 body.showConnect #connect {
+	display: block;
+}
+#audioContainer,
+#intercom {
+	display: none;
+}
+body.showIntercom #intercom {
 	display: block;
 }
 #pageSwitcher {
@@ -289,11 +293,17 @@ body.inDSK.inPreview {
 			<button onclick='signal(23)'>&check;</button>
 		</div>
 		<div id="menu">
+            <div id="intercom">
+                <ul id="peerList"></ul>
+                <div id="audioContainer"></div>
+                <input id="nameInput" type="text" placeholder="Meno" onchange="changeName()" />
+                <button id="muteBtn" onclick="toggleMute()">Mute</button>
+            </div>
 			<div id="connect">
 				<input type="text" id="wsUrl" placeholder="WebSocket host:port" value="192.168.1.2:4455"/>
 				<input type="password" id="password" placeholder="password"/>
-				<button onclick="connectWebsocket()" style="background: black;">OK</button>
 			</div>
+			<button onclick="toggleIntercom()"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" viewBox="0 0 24 24"><path stroke="#000" stroke-linecap="round" stroke-width="2" d="M3 11.3a9 9 0 0 1 18 0m-18 0h2a2 2 0 0 1 2 2v2a2 2 0 0 1-2 2m-2-6v5c0 .6.4 1 1 1h1m16-6h-2a2 2 0 0 0-2 2v2c0 1.1.9 2 2 2h1c.6 0 1-.4 1-1v-5Zm-16 6v1c0 1.1.9 2 2 2h2m0 0c0 .8.7 1.5 1.5 1.5h1a1.5 1.5 0 1 0 0-3h-1c-.8 0-1.5.7-1.5 1.5Z"/></svg></button>
 			<button onclick="toggleConnect()"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" stroke-width="1.5" color="#000"><path stroke="#000" stroke-linecap="round" stroke-linejoin="round" d="M14 12c0-2-2-5-5-5H7c-3 0-5 2-5 5a5 5 0 0 0 5 5"/><path stroke="#000" stroke-linecap="round" stroke-linejoin="round" d="M10 12c0 2 2 5 5 5h2c3 0 5-2 5-5a5 5 0 0 0-5-5"/></svg></button>
 			<button onclick="toggleScreen()"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" stroke-width="1.5" color="#000"><path stroke="#000" stroke-linecap="round" stroke-linejoin="round" d="M15 12v4l-1 1H4l-1-1V8l1-1h10l1 1v4Zm0 0 5-4h1v8h-1l-5-4Z"/></svg></button>
 			<button onclick="toggleFullscreen()"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" fill="none" stroke-width="1.5" color="#000"><path stroke="#000" stroke-linecap="round" stroke-linejoin="round" d="m17 8-5-5-5 5M17 16l-5 5-5-5"/></svg></button>
@@ -435,6 +445,16 @@ const signals = {
 	22: 'ISO-',
 	23: '✓',
 }
+// Intercom
+let localStream;
+let myName = storage.getItem('myName') || 'Novy';
+document.getElementById('nameInput').value = myName;
+let room = 'intercom';
+let socket;
+let peers = {}; // peerId -> {pc: RTCPeerConnection, name: string}
+let isMuted = false;
+//const myId = storage.getItem('myId') || crypto.randomUUID();
+const myId = crypto.randomUUID();
 
 document.addEventListener("visibilitychange", function() {
 	if (document.visibilityState === 'visible') {
@@ -514,9 +534,25 @@ function signal(i) {
 	}));
 }
 
+function intercomBroadcast(data) {
+	websocket.send(JSON.stringify({
+		"op": 6,
+		"d": {
+			"requestType": "BroadcastCustomEvent",
+			"requestId": "c",
+			"requestData": {
+				"eventData": {
+					"type": "intercom",
+                    ...data
+				}
+			}
+		}
+	}));
+}
+
 function parseMessage({op, d}) {
 	if (op==0) {
-		const response = {"op":1,"d":{"rpcVersion":1,"eventSubscriptions":4+16+512}};
+		const response = {"op":1,"d":{"rpcVersion":1,"eventSubscriptions":1+4+16+512}};
 		if (d.authentication) {
 			const password = document.getElementById("password").value;
 			response.d.authentication = btoa(sha256(btoa(sha256(password + d.authentication.salt)) + d.authentication.challenge));
@@ -545,6 +581,11 @@ function parseMessage({op, d}) {
 					"requestData": {}
 				}
 			}));
+            intercomBroadcast({
+                t: 'peer',
+                fromId: myId,
+                name: myName,
+            });
 			return;
 		}
 	}
@@ -619,14 +660,41 @@ function parseMessage({op, d}) {
 		}
 		*/
 
-		else if (eventType == "CustomEvent"
-				&& d.eventData.type == "tally"
-				&& d.eventData.to == tallyId) {
-			console.log(d.eventData.signal, signals[d.eventType.signal])
-			signalEl.innerText = signals[d.eventData.signal||0] || "";
-			if (clearSignalTimeout) clearTimeout(clearSignalTimeout);
-			clearSignalTimeout = setTimeout(function(){signalEl.innerText = ""}, 10000)
-		}
+        else if (eventType == "CustomEvent") {
+            if (d.eventData.type == "tally" && d.eventData.to == tallyId) {
+                console.log(d.eventData.signal, signals[d.eventType.signal])
+                signalEl.innerText = signals[d.eventData.signal||0] || "";
+                if (clearSignalTimeout) clearTimeout(clearSignalTimeout);
+                clearSignalTimeout = setTimeout(function(){signalEl.innerText = ""}, 10000)
+            }
+            else if (d.eventData.type == "intercom") {
+                const msg = d.eventData;
+                console.log(msg);
+                if (msg.t == 'peer') {
+                    if (msg.fromId !== myId) {
+                        addPeer(msg.fromId, msg.name, true);
+                    }
+                }
+                else if (msg.t == 'offer') {
+                    if (msg.toId === myId) {
+                        handleOffer(msg.fromId, msg.name, msg.offer);
+                    }
+                }
+                else if (msg.t == 'answer') {
+                    if (msg.toId === myId && peers[msg.fromId]) {
+                        peers[msg.fromId].pc.setRemoteDescription(msg.answer);
+                    }
+                }
+                else if (msg.t == 'candidate') {
+                    if (msg.toId === myId && peers[msg.fromId]) {
+                        peers[msg.fromId].pc.addIceCandidate(msg.candidate);
+                    }
+                }
+                else if (msg.t == 'peer-left') {
+                    removePeer(msg.id);
+                }
+            }
+        }
 	}
 }
 
@@ -672,8 +740,19 @@ function toggleScreen() {
 	}
 }
 
+function toggleIntercom() {
+    if (!document.body.classList.toggle("showIntercom")) {
+        connectWebRTC();
+    }
+}
+
+function connectWebRTC() {
+}
+
 function toggleConnect() {
-	document.body.classList.toggle("showConnect");
+    if (!document.body.classList.toggle("showConnect")) {
+        connectWebsocket();
+    }
 }
 
 function connectWebsocket() {
@@ -703,6 +782,9 @@ function connectWebsocket() {
 		if (!reconnectInterval) {
 			reconnectInterval = setInterval(connectWebsocket, 3000);
 		}
+        Object.values(peers).forEach(p => p.pc.close());
+        peers = {};
+        updatePeerList();
 	};
 
 	websocket.onerror = function(evt) {
@@ -739,5 +821,118 @@ function toggleFullscreen() {
 	}
 }
 select(tallyId);
+
+async function addPeer(fromId, name, initiate) {
+    if (peers[fromId]) {
+        peers[fromId].name = name;
+        return;
+    }
+
+    const pc = new RTCPeerConnection({
+        iceServers: []//[{ urls: 'stun:stun.l.google.com:19302' }]
+    });
+
+    pc.onicecandidate = (e) => {
+        if (e.candidate) {
+            intercomBroadcast({
+                t: 'candidate',
+                candidate: e.candidate,
+                fromId: myId,
+                toId: fromId
+            });
+        }
+    };
+
+    pc.ontrack = (e) => {
+        const audio = document.createElement('audio');
+        audio.srcObject = e.streams[0];
+        audio.autoplay = true;
+        audio.controls = true;
+        document.getElementById('audioContainer').appendChild(audio);
+    };
+
+    pc.onconnectionstatechange = (e) => {
+        if (pc.connectionState == 'disconnected') {
+            console.log('peer', fromId, pc.connectionState)
+            removePeer(fromId);
+            addPeer(fromId, name, true); // reconnect
+        }
+    };
+
+    peers[fromId] = { pc, name };
+
+    if (!localStream) {
+        try {
+            localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch (e) {
+            console.error('Error accessing microphone:', e);
+        }
+    } else {
+        localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
+    }
+
+    updatePeerList();
+
+    if (initiate) {
+        const offer = await pc.createOffer();
+        await pc.setLocalDescription(offer);
+        intercomBroadcast({
+            t: 'offer',
+            offer: pc.localDescription,
+            fromId: myId,
+            name: myName,
+            toId: fromId
+        });
+    }
+}
+
+async function handleOffer(fromId, name, offer) {
+    let peer = peers[fromId];
+    if (!peer) {
+         addPeer(fromId, name, false);
+         peer = peers[fromId];
+    }
+
+    await peer.pc.setRemoteDescription(offer);
+    const answer = await peer.pc.createAnswer();
+    await peer.pc.setLocalDescription(answer);
+    intercomBroadcast({
+        t: 'answer',
+        answer: peer.pc.localDescription,
+        fromId: myId,
+        toId: fromId
+    });
+}
+
+function removePeer(fromId) {
+    if (peers[fromId]) {
+        peers[fromId].pc.close();
+        delete peers[fromId];
+        updatePeerList();
+    }
+}
+
+function updatePeerList() {
+    const ul = document.getElementById('peerList');
+    ul.innerHTML = '';
+    Object.values(peers).forEach(p => {
+        const li = document.createElement('li');
+        li.textContent = p.name;
+        ul.appendChild(li);
+    });
+}
+
+function toggleMute() {
+    if (!localStream) return;
+    isMuted = !isMuted;
+    localStream.getAudioTracks()[0].enabled = !isMuted;
+    document.getElementById('muteBtn').textContent = isMuted ? 'Unmute' : 'Mute';
+}
+
+function changeName() {
+    myName = document.getElementById('nameInput').value;
+    storage.setItem('myName', myName);
+    //storage.setItem('myId', myId);
+}
 </script>
 </html>
