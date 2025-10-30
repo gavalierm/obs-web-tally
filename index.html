@@ -408,6 +408,14 @@ function sha256(ascii) {
 	return result;
 };
 
+function randomUUID() {
+  return 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, function(c) {
+    const r = Math.random() * 16 | 0;
+    const v = c === 'x' ? r : (r & 0x3 | 0x8);
+    return v.toString(16);
+  });
+}
+
 var storage = storageAvailable('localStorage') ? localStorage : {};
 let socketServer = storage["socketServer"] || "192.168.2.18:4455";
 document.getElementById("wsUrl").value = socketServer;
@@ -453,8 +461,8 @@ let room = 'intercom';
 let socket;
 let peers = {}; // peerId -> {pc: RTCPeerConnection, name: string}
 let isMuted = false;
-//const myId = storage.getItem('myId') || crypto.randomUUID();
-const myId = crypto.randomUUID();
+//const myId = storage.getItem('myId') || randomUUID();
+const myId = randomUUID();
 
 document.addEventListener("visibilitychange", function() {
 	if (document.visibilityState === 'visible') {
@@ -534,7 +542,7 @@ function signal(i) {
 	}));
 }
 
-function intercomBroadcast(data) {
+function broadcastCustomEvent(data) {
 	websocket.send(JSON.stringify({
 		"op": 6,
 		"d": {
@@ -550,7 +558,7 @@ function intercomBroadcast(data) {
 	}));
 }
 
-function parseMessage({op, d}) {
+async function parseMessage({op, d}) {
 	if (op==0) {
 		const response = {"op":1,"d":{"rpcVersion":1,"eventSubscriptions":1+4+16+512}};
 		if (d.authentication) {
@@ -581,7 +589,7 @@ function parseMessage({op, d}) {
 					"requestData": {}
 				}
 			}));
-            intercomBroadcast({
+            broadcastCustomEvent({
                 t: 'peer',
                 fromId: myId,
                 name: myName,
@@ -677,7 +685,7 @@ function parseMessage({op, d}) {
                 }
                 else if (msg.t == 'offer') {
                     if (msg.toId === myId) {
-                        handleOffer(msg.fromId, msg.name, msg.offer);
+                        await handleOffer(msg.fromId, msg.name, msg.offer);
                     }
                 }
                 else if (msg.t == 'answer') {
@@ -691,7 +699,7 @@ function parseMessage({op, d}) {
                     }
                 }
                 else if (msg.t == 'peer-left') {
-                    removePeer(msg.id);
+                    removePeer(msg.fromId);
                 }
             }
         }
@@ -742,11 +750,7 @@ function toggleScreen() {
 
 function toggleIntercom() {
     if (!document.body.classList.toggle("showIntercom")) {
-        connectWebRTC();
     }
-}
-
-function connectWebRTC() {
 }
 
 function toggleConnect() {
@@ -825,6 +829,10 @@ select(tallyId);
 async function addPeer(fromId, name, initiate) {
     if (peers[fromId]) {
         peers[fromId].name = name;
+        // Ensure tracks are added even if peer was created before localStream was ready
+        if (localStream && peers[fromId].pc.getReceivers().length === 0) {
+            localStream.getTracks().forEach(track => peers[fromId].pc.addTrack(track, localStream));
+        }
         return;
     }
 
@@ -834,7 +842,7 @@ async function addPeer(fromId, name, initiate) {
 
     pc.onicecandidate = (e) => {
         if (e.candidate) {
-            intercomBroadcast({
+            broadcastCustomEvent({
                 t: 'candidate',
                 candidate: e.candidate,
                 fromId: myId,
@@ -855,7 +863,8 @@ async function addPeer(fromId, name, initiate) {
         if (pc.connectionState == 'disconnected') {
             console.log('peer', fromId, pc.connectionState)
             removePeer(fromId);
-            addPeer(fromId, name, true); // reconnect
+            // addPeer(fromId, name, true); // reconnect
+            // TODO: reannounce myself using t:peer
         }
     };
 
@@ -863,9 +872,20 @@ async function addPeer(fromId, name, initiate) {
 
     if (!localStream) {
         try {
-            localStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+            localStream = await navigator.mediaDevices.getUserMedia({
+                video: false,
+                audio: {
+                    sampleRate: { ideal: 48000 },
+                    echoCancellation: false,
+                    noiseSuppression: false,
+                    autoGainControl: false,
+                    sampleSize: 24,
+                }
+            });
         } catch (e) {
             console.error('Error accessing microphone:', e);
+            removePeer(fromId);
+            return;
         }
     } else {
         localStream.getTracks().forEach(track => pc.addTrack(track, localStream));
@@ -874,9 +894,19 @@ async function addPeer(fromId, name, initiate) {
     updatePeerList();
 
     if (initiate) {
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        intercomBroadcast({
+        try {
+            const offer = await pc.createOffer();
+            offer.sdp = offer.sdp.replace(
+              /a=fmtp:111 .*?/g,
+              'a=fmtp:111 maxaveragebitrate=96000; maxplaybackrate=48000; cbr=0; useinbandfec=1; maxcodedaudiobandwidth=fullband'
+            );
+            await pc.setLocalDescription(offer);
+        } catch (e) {
+            console.error('Error craeteing offer:', e);
+            removePeer(fromId);
+            return;
+        }
+        broadcastCustomEvent({
             t: 'offer',
             offer: pc.localDescription,
             fromId: myId,
@@ -893,10 +923,20 @@ async function handleOffer(fromId, name, offer) {
          peer = peers[fromId];
     }
 
-    await peer.pc.setRemoteDescription(offer);
-    const answer = await peer.pc.createAnswer();
-    await peer.pc.setLocalDescription(answer);
-    intercomBroadcast({
+    try {
+        await peer.pc.setRemoteDescription(offer);
+        const answer = await peer.pc.createAnswer();
+        answer.sdp = answer.sdp.replace(
+          /a=fmtp:111 .*?/g,
+          'a=fmtp:111 maxaveragebitrate=96000; maxplaybackrate=48000; cbr=0; useinbandfec=1; maxcodedaudiobandwidth=fullband'
+        );
+        await peer.pc.setLocalDescription(answer);
+    } catch (e) {
+        console.error('Error handling offer:', e);
+        removePeer(fromId);
+        return;
+    }
+    broadcastCustomEvent({
         t: 'answer',
         answer: peer.pc.localDescription,
         fromId: myId,
